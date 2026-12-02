@@ -176,6 +176,8 @@
 
   function parseLogEntry(entry) {
     const logTypeId=Number(entry.details?.id)||0;
+    if(logTypeId===4103)return directPlayerGiftAcquisitions(entry);
+    if([4102,4800,4810].includes(logTypeId))return [];
     const known=KNOWN_TRANSACTION_LOGS.get(logTypeId);
     const title=entry.details?.title||'';
     if(/\btrade\b/i.test(title))return[];
@@ -374,6 +376,9 @@
   }
   function parseCashFlowEntry(entry,parsedItemRows=[]) {
     const entryTitle=String(entry?.details?.title||'');
+    const direct=directPlayerMoneyEvent(entry);if(direct!==null)return direct.rows;
+    if(PLAYER_ITEM_LOGS.has(Number(entry?.details?.id)))return [];
+    const faction=factionEvent(entry);if(faction!==null)return faction.rows;
     if(isMissionCreditPurchase(entryTitle))return[]; // Credits do not debit the wallet.
     const crimeContext=/crime|burglary|shoplift|theft|robbery|pickpocket|fraud|hustl|bootleg|disposal|cybercrime/i.test(entryTitle);
     // A raw Torn event may legitimately project into several analyzer workspaces at once.
@@ -411,15 +416,12 @@
     const amount=Math.abs(Number(field.value)||0);if(!(amount>0))return[];
     return [{id:`cashlog:${entry.id}`,timestamp:Number(entry.timestamp)||0,direction,amount,category:cashFlowCategory(title,direction),source:'Torn Log',title,logId:logTypeId,field:field.path,transfer:direction.startsWith('transfer')}];
   }
-  function parsePlayerTransferEntry(entry) {
-    const logTypeId=Number(entry?.details?.id)||0,meta=PLAYER_ITEM_LOGS.get(logTypeId);if(!meta)return[];
-    const payload={...(entry?.params||{}),...(entry?.data||{})},cp=extractCounterparty(payload,meta.direction),items=normalizeItems(payload);
-    return items.filter(x=>Number(x.id)>0&&Number(x.qty)>0).map((x,i)=>({id:`playeritem:${entry.id}:${x.id}:${i}`,timestamp:Number(entry.timestamp)||0,type:'item',direction:meta.direction,itemId:Number(x.id),qty:Number(x.qty),logId:logTypeId,title:entry?.details?.title||meta.label,source:'Player Transfer',counterpartyId:cp.id||0,counterpartyName:cp.name||'',message:String(payload?.message||'')}));
-  }
-  function checkpointPlayerTransferRows(rows) {
-    if(!rows?.length)return 0;const map=new Map((state.playerTransfers||[]).map(x=>[String(x.id),x]));let added=0;
-    for(const row of rows){if(!row?.id||JSON.stringify(map.get(String(row.id)))===JSON.stringify(row))continue;map.set(String(row.id),row);added++;}
-    if(added){state.playerTransfers=[...map.values()].sort((a,b)=>(Number(a.timestamp)||0)-(Number(b.timestamp)||0));if(!save('playerTransfers',state.playerTransfers))throw new AnalyzerError('STORAGE_WRITE','Item transfers could not be saved.');resetAnalyticsCache();}return added;
+  function parsePlayerTransferEntry(entry) { return directPlayerItemRows(entry); }
+  function checkpointPlayerTransferRows(rows,logIds=[]) {
+    if(!rows?.length&&!logIds.length)return 0;
+    const previous=state.playerTransfers||[],next=replaceDirectPlayerItemRows(previous,rows,logIds);
+    if(JSON.stringify(previous)===JSON.stringify(next))return 0;
+    state.playerTransfers=next;if(!save('playerTransfers',next))throw new AnalyzerError('STORAGE_WRITE','Item transfers could not be saved.');resetAnalyticsCache();return rows.length||1;
   }
   function itemUseTitle(title) { return /^item use\b/i.test(String(title||'')); }
   function consumedItemsFromPayload(payload) {
@@ -449,6 +451,9 @@
     if(added){state.itemConsumptions=[...map.values()].sort((a,b)=>(Number(a.timestamp)||0)-(Number(b.timestamp)||0));if(!save('itemConsumptions',state.itemConsumptions))throw new AnalyzerError('STORAGE_WRITE','Item use history could not be saved.');resetAnalyticsCache();}return added;
   }
   function unrecognizedRowFor(entry) {
+    const directAudit=directPlayerAudit(entry);if(directAudit!==undefined)return directAudit;
+    const faction=factionEvent(entry);
+    if(faction!==null){const a=faction.audit;if(!a)return null;return {id:'unmapped:'+entry.id,timestamp:Number(entry.timestamp)||0,logId:Number(entry?.details?.id)||0,title:String(entry?.details?.title||''),category:'Faction Accounting',field:a.field,amount:a.amount,amountKnown:a.amountKnown,reason:a.reason};}
     const logTypeId=Number(entry?.details?.id)||0,title=String(entry?.details?.title||''),category=String(entry?.details?.category||entry?.category||'');
     if(isMissionCreditPurchase(title))return null;
     const huntingMissing=huntingMissingCashComponent(entry);
