@@ -2,7 +2,7 @@
 
 A local-first Torn and Torn PDA userscript for cash flow, net worth and FIFO trading.
 
-**Source version: 0.5.13.** Individual Data Quality warnings and errors now open as a rendered HTML Torn Mail diagnostic report with inline styling, while Copy troubleshooting details remains plain text. The draft groups the specific notice, suggested action, TCFA/sync history, runtime/device/storage details, active sync state and sanitized context into readable sections. TCFA still never sends Torn Mail automatically; the player must review the compose screen and press Send manually.
+**Source version: 0.5.14.** Individual Data Quality warnings and errors now open as a rendered HTML Torn Mail diagnostic report with inline styling, while Copy troubleshooting details remains plain text. The draft groups the specific notice, suggested action, TCFA/sync history, runtime/device/storage details, active sync state and sanitized context into readable sections. TCFA still never sends Torn Mail automatically; the player must review the compose screen and press Send manually.
 
 ## v0.5.13 storage reliability and Player Trade assets
 
@@ -136,3 +136,11 @@ See [architecture and validation](docs/ARCHITECTURE.md) and [historical release 
 ## Use
 
 A community userscript for personal Torn gameplay analytics. Review the source before installing and use it at your discretion.
+
+## v0.5.14 faction accounting
+
+Dedicated faction event classification, signed balance, estimated adjusted net worth, reconciliation review, and CSV fields. Full Resync is required to reclassify historical logs. Live account-specific log verification remains pending.
+
+## v0.5.14 player transfer and snapshot-window accounting
+
+Strict direct player cash fields, deterministic item transfer rows, explicit gift acquisitions, and comparable snapshot-window reconciliation. Item values use current catalog estimates, not historical prices. Full Resync and live log verification are required.

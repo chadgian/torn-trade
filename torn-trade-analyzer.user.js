@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Cash Flow Analyzer
 // @namespace    obliviate.torn.trade.analyzer
-// @version      0.5.13
+// @version      0.5.14
 // @description  Local Torn finances, searchable transactions, FIFO trade accounting, configurable financial exclusions and transparent data-quality diagnostics.
 // @author       obliviate + ChatGPT
 // @match        https://www.torn.com/*
@@ -425,9 +425,9 @@
 
 
   // Source: state.js
-  const VERSION = '0.5.13';
+  const VERSION = '0.5.14';
   // UI-only releases must not invalidate previously verified accounting history.
-  const ACCOUNTING_VERSION = '0.5.13';
+  const ACCOUNTING_VERSION = '0.5.14';
   const HISTORY_PAGINATION_VERSION = 3;
   const API_KEY = '_###PDA-APIKEY###_';
   const NS = 'tta:v1:';
@@ -464,6 +464,7 @@
     [6810,{direction:'out',field:'money_given',category:'Player Transfers',label:'Faction payday sent'}],
     [6811,{direction:'in',field:'money_given',category:'Faction Income',label:'Faction payday received'}],
     [6735,{direction:'out',field:'money_given',category:'Player Transfers',label:'Faction money given'}],
+    [6736,{direction:'transfer-in',field:'money_given',category:'Faction Transfer',label:'Faction money received'}],
     [5531,{direction:'in',field:'money',category:'Stocks / Investing',label:'Stock dividend'}],
   ]);
   const PLAYER_ITEM_LOGS = new Map([
@@ -978,12 +979,18 @@
   function dataQualityNotices() {
     const rows=[...(state.notices||[])],add=(code,message,context={})=>rows.push({code,severity:'warning',message,context});
     if(state.demo)return [...rows,{code:'DEMO_DATA',severity:'info',message:'Sample trade data. Connect a key in Settings for your history.',context:{}}];
+    const factionRows=state.cashFlows||[],factionAudit=state.unrecognizedFinancial||[],pairs=factionPotentialDuplicateCount(factionRows);
+    const playerReview=factionAudit.filter(r=>r.category==='Player Transfers').length;if(playerReview)add('PLAYER_TRANSFER_REVIEW',playerReview+' direct player transfer events need amount or quantity verification. They are excluded from new parsed totals. Full Resync repairs historical acquisition rows.',{count:playerReview});
+    if(pairs)add('FACTION_PAYOUT_REVIEW',pairs+' same-second payout/payday pairs require review; no amount-only deduplication was applied.',{count:pairs});
+    const fLatest=latestFinancialSnapshot(),fPrior=(state.financialSnapshots||[]).filter(s=>s!==fLatest&&Number(s.moneyObservedAt)<Number(fLatest?.moneyObservedAt)&&factionBalance(s)!==null).sort((a,b)=>b.moneyObservedAt-a.moneyObservedAt)[0];
+    const fRecon=factionReconciliation(fPrior,fLatest,factionRows,factionAudit);
+    if(fRecon&&fRecon.difference!==0)add('FACTION_BALANCE_GAP','Recorded faction balance movement differs from the observed movement. Check snapshot timing, faction membership and unclassified events; no income was inferred.',{source:'Faction Accounting'});
     const last=Number(state.sync?.lastSync)||0;
     if(!last)add('HISTORY_MISSING','History has not been checked yet. Quick Sync starts today; Full Resync loads older acquisitions.');
     else if(nowSec()-last>300)add('HISTORY_STALE',`History was last checked ${tctDateTimeStr(last)} TCT. Recent sales may be missing.`,{timestamp:last});
     if(!state.sync?.firstSyncComplete)add('HISTORY_PARTIAL','Older acquisitions may be missing. Use Full Resync for historical FIFO coverage.');
     else if(state.sync.historyPaginationVersion!==HISTORY_PAGINATION_VERSION)add('HISTORY_COVERAGE_RECHECK','Earlier history was checked with older cursor handling. Full Resync verifies that no older batches were excluded.');
-    if((state.transactions.length||state.cashFlows.length)&&state.sync?.accountingVersion!==ACCOUNTING_VERSION&&!rows.some(row=>row.code==='PARSER_UPDATED'))add('PARSER_UPDATED','Player Trade asset accounting changed. Full Resync is needed to reclassify older property, company, faction and NAP exchanges without guessing item profit.',{source:'migration'});
+    if((state.transactions.length||state.cashFlows.length)&&state.sync?.accountingVersion!==ACCOUNTING_VERSION&&!rows.some(row=>row.code==='PARSER_UPDATED'))add('PARSER_UPDATED','Faction and player trade accounting changed. Full Resync is needed to reclassify historical records.',{source:'migration'});
     const legacyBountyCosts=(state.cashFlows||[]).filter(row=>Number(row?.logId)===6700&&row?.bountyCostVerified!==true&&String(row?.field||'')!=='cost').length;
     if(legacyBountyCosts)add('BOUNTY_COST_RECHECK',`${qty(legacyBountyCosts)} bounty placement${legacyBountyCosts===1?'':'s'} may still show the listed reward instead of Torn's total placement cost.`,{count:legacyBountyCosts,source:'migration'});
     if(state.sync?.diagnostics?.customLogPermissions&&!rows.some(row=>row.code==='LOG_SCOPE'))add('LOG_SCOPE','This key restricts log access. Events outside its permissions may be missing.');
@@ -1930,7 +1937,7 @@
     if(!hasApiKey())return null;const snap={timestamp:nowSec(),networth:null,money:null};
     await requireAccountIdentity();
     try{const n=await apiGet('/user/networth');if(!n?.networth)throw new Error('Missing networth');snap.networth=n.networth;snap.timestamp=Number(n.networth.timestamp)||snap.timestamp;resolveDiagnostic('NETWORTH_UNAVAILABLE');}catch(_){reportDiagnostic('NETWORTH_UNAVAILABLE','warning','Net-worth snapshot could not be refreshed.',{source:'/user/networth'});}
-    try{const m=await apiGet('/user/money');if(!m?.money)throw new Error('Missing money');snap.money=m.money;resolveDiagnostic('MONEY_UNAVAILABLE');}catch(_){reportDiagnostic('MONEY_UNAVAILABLE','warning','Current money snapshot could not be refreshed.',{source:'/user/money'});}
+    try{const m=await apiGet('/user/money');if(!m?.money)throw new Error('Missing money');snap.money=m.money;snap.moneyObservedAt=nowSec();resolveDiagnostic('MONEY_UNAVAILABLE');}catch(_){reportDiagnostic('MONEY_UNAVAILABLE','warning','Current money snapshot could not be refreshed.',{source:'/user/money'});}
     if(!snap.networth&&!snap.money)return null;
     const list=(state.financialSnapshots||[]).filter(x=>Math.abs((Number(x.timestamp)||0)-snap.timestamp)>300);list.push(snap);const next=list.sort((a,b)=>a.timestamp-b.timestamp).slice(-180);await saveDurable('financialSnapshots',next);state.financialSnapshots=next;return snap;
   }
@@ -2162,20 +2169,20 @@
     return {rows,total,days,avg:total/days,categories,largest,previous,changePct:previous>0?(total-previous)/previous*100:null};
   }
   function categoryAnalyticsHtml(summary,kind) {if(!summary.categories.length)return '<div class="tta-empty">No recognized activity in this period.</div>';return `<div class="tta-analytics-bars">${summary.categories.slice(0,8).map(r=>`<div class="tta-analytics-row"><div class="tta-analytics-label"><span>${esc(r.category)}</span><b>${money(r.amount,true)}</b></div><div class="tta-analytics-track"><span style="width:${Math.max(2,Math.min(100,r.pct)).toFixed(1)}%"></span></div><small>${r.pct.toFixed(1)}% of ${kind}</small></div>`).join('')}</div>`;}
-  function currentGoalValue(goal) {const snap=latestFinancialSnapshot();if(goal.type==='networth')return Number(snap?.networth?.total)||0;if(goal.type==='cash')return sumMoneyTree(snap?.money)||0;if(goal.type==='dailyIncome'){const d=cashFlowBoundsToday();return cashFlowSummary(d.from,d.to).earned;}return 0;}
-  function goalTypeLabel(type){return type==='networth'?'Net worth':type==='cash'?'Accessible cash':'Daily income';}
-  function goalsHtml() {const cards=(state.goals||[]).map(g=>{const current=currentGoalValue(g),target=Math.max(1,Number(g.target)||1),pct=Math.max(0,Math.min(100,current/target*100));return `<div class="tta-goal"><div class="tta-goal-head"><div><strong>${esc(g.label||goalTypeLabel(g.type))}</strong><small>${esc(goalTypeLabel(g.type))} target</small></div><button class="tta-iconbtn tta-goal-remove" data-act="removeGoal" data-id="${esc(g.id)}" title="Remove goal">\u00D7</button></div><div class="tta-goal-values"><b>${money(current)}</b><span>of ${money(target)}</span></div><div class="tta-goal-track"><span style="width:${pct.toFixed(1)}%"></span></div><small>${pct.toFixed(1)}% complete</small></div>`;}).join('');return `<div class="tta-goal-form"><input id="tta-goal-label" class="tta-history-search" placeholder="Goal name (optional)"><select id="tta-goal-type" class="tta-history-search"><option value="networth">Net worth target</option><option value="cash">Accessible cash target</option><option value="dailyIncome">Daily income target</option></select><input id="tta-goal-target" class="tta-history-search" type="number" min="1" inputmode="numeric" placeholder="Target amount"><button class="tta-btn" data-act="addGoal">Add goal</button></div><div class="tta-goal-list">${cards||'<div class="tta-empty">No goals yet. Add a target to track progress from your latest synced data.</div>'}</div>`;}
+  function currentGoalValue(goal) {const snap=latestFinancialSnapshot();if(goal.type==='adjustedNetworth')return adjustedFactionNetWorth(snap);if(goal.type==='networth')return Number(snap?.networth?.total)||0;if(goal.type==='cash')return sumMoneyTree(snap?.money)||0;if(goal.type==='dailyIncome'){const d=cashFlowBoundsToday();return cashFlowSummary(d.from,d.to).earned;}return 0;}
+  function goalTypeLabel(type){return type==='adjustedNetworth'?'Adjusted net worth (estimate)':type==='networth'?'Official net worth':type==='cash'?'Accessible cash':'Daily income';}
+  function goalsHtml() {const cards=(state.goals||[]).map(g=>{const current=currentGoalValue(g),target=Math.max(1,Number(g.target)||1),pct=Math.max(0,Math.min(100,current/target*100));return `<div class="tta-goal"><div class="tta-goal-head"><div><strong>${esc(g.label||goalTypeLabel(g.type))}</strong><small>${esc(goalTypeLabel(g.type))} target</small></div><button class="tta-iconbtn tta-goal-remove" data-act="removeGoal" data-id="${esc(g.id)}" title="Remove goal">\u00D7</button></div><div class="tta-goal-values"><b>${current===null?'Unavailable':money(current)}</b><span>of ${money(target)}</span></div><div class="tta-goal-track"><span style="width:${pct.toFixed(1)}%"></span></div><small>${current===null?'Waiting for a complete snapshot':pct.toFixed(1)+'% complete'}</small></div>`;}).join('');return `<div class="tta-goal-form"><input id="tta-goal-label" class="tta-history-search" placeholder="Goal name (optional)"><select id="tta-goal-type" class="tta-history-search"><option value="networth">Official net worth target</option><option value="adjustedNetworth">Adjusted net worth target (estimate)</option><option value="cash">Accessible cash target</option><option value="dailyIncome">Daily income target</option></select><input id="tta-goal-target" class="tta-history-search" type="number" min="1" inputmode="numeric" placeholder="Target amount"><button class="tta-btn" data-act="addGoal">Add goal</button></div><div class="tta-goal-list">${cards||'<div class="tta-empty">No goals yet. Add a target to track progress from your latest synced data.</div>'}</div>`;}
   function insightsHtml() {const spend=analyticsSummary('out'),income=analyticsSummary('in'),u=(state.unrecognizedFinancial||[]).slice(0,20),range=analysisRange(),rangeLabel=state.dateMode==='all'?'All cached history':`${tctDateStr(range.from)} \u2013 ${tctDateStr(range.to)}`;const largestSpend=spend.largest?`${flowActivityLabel(spend.largest)} \u00B7 ${money(spend.largest.amount)}`:'\u2014',largestIncome=income.largest?`${flowActivityLabel(income.largest)} \u00B7 ${money(income.largest.amount)}`:'\u2014';return `${header('Insights & Goals','Spending, income, coverage and targets',true)}<div class="tta-content">${periodChipsHtml()}<div class="tta-period"><div><small>Analytics period</small><strong>${esc(rangeLabel)}</strong></div></div><div class="tta-insight-grid"><section class="tta-fin-section"><div class="tta-sectionhead"><div><small>Expenses</small><h3>Spending analytics</h3></div></div><div class="tta-fin-grid"><div class="tta-stat"><label>Total spent</label><b class="neg">${money(spend.total)}</b></div><div class="tta-stat"><label>Average / day</label><b>${money(spend.avg)}</b></div><div class="tta-stat"><label>Largest expense</label><b title="${esc(largestSpend)}">${spend.largest?money(spend.largest.amount,true):'\u2014'}</b></div><div class="tta-stat"><label>vs previous period</label><b class="${spend.changePct==null?'':spend.changePct<=0?'pos':'neg'}">${spend.changePct==null?'\u2014':`${spend.changePct>=0?'+':''}${spend.changePct.toFixed(1)}%`}</b></div></div>${categoryAnalyticsHtml(spend,'spending')}<div class="tta-snapshot-note">Largest: ${esc(largestSpend)}</div></section><section class="tta-fin-section"><div class="tta-sectionhead"><div><small>Income</small><h3>Income analytics</h3></div></div><div class="tta-fin-grid"><div class="tta-stat"><label>Total income</label><b class="pos">${money(income.total)}</b></div><div class="tta-stat"><label>Average / day</label><b>${money(income.avg)}</b></div><div class="tta-stat"><label>Largest income</label><b title="${esc(largestIncome)}">${income.largest?money(income.largest.amount,true):'\u2014'}</b></div><div class="tta-stat"><label>vs previous period</label><b class="${income.changePct==null?'':income.changePct>=0?'pos':'neg'}">${income.changePct==null?'\u2014':`${income.changePct>=0?'+':''}${income.changePct.toFixed(1)}%`}</b></div></div>${categoryAnalyticsHtml(income,'income')}<div class="tta-snapshot-note">Largest: ${esc(largestIncome)}</div></section></div><section class="tta-fin-section"><div class="tta-sectionhead"><div><small>Coverage diagnostics</small><h3>Unrecognized financial events</h3></div><span class="tta-sectionhint">${qty(state.unrecognizedFinancial.length)} cached</span></div>${u.length?`<div class="tta-unmapped-list">${u.map(x=>`<div class="tta-unmapped"><div><strong>${esc(x.title)}</strong><small>${esc(tctDateTimeStr(x.timestamp))} TCT \u00B7 log ${x.logId} \u00B7 ${esc(x.field||'cash field not confirmed')} \u00B7 ${esc(x.reason||'Needs classification')}</small></div><b>${x.amountKnown===false?'Pending review':money(x.amount||0)}</b></div>`).join('')}</div>`:'<div class="tta-empty">No currently unrecognized money-bearing logs are cached.</div>'}<div class="tta-note">These events are excluded from totals until the analyzer can classify them safely. Only normalized diagnostic details are stored; raw Torn logs are not retained.</div></section><section class="tta-fin-section"><div class="tta-sectionhead"><div><small>Targets</small><h3>Financial goals</h3></div></div>${goalsHtml()}</section></div>`;}
   function sumMoneyTree(v){if(typeof v==='number'&&Number.isFinite(v))return v;if(Array.isArray(v))return v.reduce((n,x)=>n+sumMoneyTree(x),0);if(v&&typeof v==='object')return Object.values(v).reduce((n,x)=>n+sumMoneyTree(x),0);return 0;}
-  function netWorthHistoryPoints(){const {from,to}=selectedPeriodBoundsTct(nowSec()),byDay=new Map();for(const s of state.financialSnapshots||[]){const ts=Number(s?.networth?.timestamp||s?.timestamp)||0,total=Number(s?.networth?.total);if(!(ts>0)||!Number.isFinite(total)||(state.dateMode!=='all'&&(ts<from||ts>to)))continue;const day=tctDayStart(ts),prev=byDay.get(day);if(!prev||ts>prev.ts)byDay.set(day,{ts,total});}return [...byDay.values()].sort((a,b)=>a.ts-b.ts);}
-  function netWorthTimelineHtml(){const pts=netWorthHistoryPoints();if(pts.length<2)return '<div class="tta-empty tta-nw-empty"><strong>Timeline starts after two TCT days are stored.</strong><small>Keep syncing normally; the analyzer keeps the latest snapshot for each day.</small></div>';const w=360,h=150,padL=53,padR=8,padT=12,padB=24,min=Math.min(...pts.map(x=>x.total)),max=Math.max(...pts.map(x=>x.total)),span=Math.max(1,max-min),x=i=>padL+(w-padL-padR)*(pts.length===1?0:i/(pts.length-1)),y=v=>padT+(h-padT-padB)*(1-(v-min)/span),line=pts.map((p,i)=>`${i?'L':'M'}${x(i).toFixed(1)} ${y(p.total).toFixed(1)}`).join(' ');return `<div class="tta-nw-chart"><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Net worth history"><line class="tta-grid" x1="${padL}" y1="${padT}" x2="${padL}" y2="${h-padB}"/><line class="tta-grid" x1="${padL}" y1="${h-padB}" x2="${w-padR}" y2="${h-padB}"/><text class="tta-axis" x="2" y="${padT+4}">${esc(money(max,true))}</text><text class="tta-axis" x="2" y="${h-padB+4}">${esc(money(min,true))}</text><path class="tta-nw-line" d="${line}"/>${pts.map((p,i)=>`<circle class="tta-nw-point" cx="${x(i)}" cy="${y(p.total)}" r="2.4"><title>${esc(tctDateStr(p.ts))}: ${esc(money(p.total))}</title></circle>`).join('')}</svg><div class="tta-nw-chart-meta"><span>${esc(tctDateStr(pts[0].ts))}</span><b class="${pts[pts.length-1].total>=pts[0].total?'pos':'neg'}">${money(pts[pts.length-1].total-pts[0].total)}</b><span>${esc(tctDateStr(pts[pts.length-1].ts))}</span></div></div>`;}
+  function netWorthHistoryPoints(adjusted=false){const {from,to}=selectedPeriodBoundsTct(nowSec()),byDay=new Map();for(const s of state.financialSnapshots||[]){const ts=Number(s?.networth?.timestamp||s?.timestamp)||0,total=adjusted?adjustedFactionNetWorth(s):Number(s?.networth?.total);if(!(ts>0)||!Number.isFinite(total)||(state.dateMode!=='all'&&(ts<from||ts>to)))continue;const day=tctDayStart(ts),prev=byDay.get(day);if(!prev||ts>prev.ts)byDay.set(day,{ts,total});}return [...byDay.values()].sort((a,b)=>a.ts-b.ts);}
+  function netWorthTimelineHtml(adjusted=false){const pts=netWorthHistoryPoints(adjusted);if(pts.length<2)return '<div class="tta-empty tta-nw-empty"><strong>Timeline starts after two TCT days are stored.</strong><small>Keep syncing normally; the analyzer keeps the latest snapshot for each day.</small></div>';const w=360,h=150,padL=53,padR=8,padT=12,padB=24,min=Math.min(...pts.map(x=>x.total)),max=Math.max(...pts.map(x=>x.total)),span=Math.max(1,max-min),x=i=>padL+(w-padL-padR)*(pts.length===1?0:i/(pts.length-1)),y=v=>padT+(h-padT-padB)*(1-(v-min)/span),line=pts.map((p,i)=>`${i?'L':'M'}${x(i).toFixed(1)} ${y(p.total).toFixed(1)}`).join(' ');return `<div class="tta-nw-chart"><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="${adjusted?'Adjusted net worth history (estimate)':'Official net worth history'}"><line class="tta-grid" x1="${padL}" y1="${padT}" x2="${padL}" y2="${h-padB}"/><line class="tta-grid" x1="${padL}" y1="${h-padB}" x2="${w-padR}" y2="${h-padB}"/><text class="tta-axis" x="2" y="${padT+4}">${esc(money(max,true))}</text><text class="tta-axis" x="2" y="${h-padB+4}">${esc(money(min,true))}</text><path class="tta-nw-line" d="${line}"/>${pts.map((p,i)=>`<circle class="tta-nw-point" cx="${x(i)}" cy="${y(p.total)}" r="2.4"><title>${esc(tctDateStr(p.ts))}: ${esc(money(p.total))}</title></circle>`).join('')}</svg><div class="tta-nw-chart-meta"><span>${esc(tctDateStr(pts[0].ts))}</span><b class="${pts[pts.length-1].total>=pts[0].total?'pos':'neg'}">${money(pts[pts.length-1].total-pts[0].total)}</b><span>${esc(tctDateStr(pts[pts.length-1].ts))}</span></div></div>`;}
   function assetAllocationHtml(nw){if(!nw)return '<div class="tta-empty">No Torn net-worth snapshot loaded.</div>';const groups=[['Money',sumMoneyTree(nw.money)],['Items',sumMoneyTree(nw.items)],['Points',Number(nw.points)||0],['Other assets',sumMoneyTree(nw.assets)]].filter(x=>x[1]>0),total=groups.reduce((n,x)=>n+x[1],0);return groups.length?`<div class="tta-allocation">${groups.map(([label,value])=>{const pct=total?value/total*100:0;return `<div class="tta-allocation-row"><div><span>${esc(label)}</span><b>${money(value,true)}</b></div><div class="tta-analytics-track"><span style="width:${Math.max(2,pct).toFixed(1)}%"></span></div><small>${pct.toFixed(1)}%</small></div>`;}).join('')}</div>`:'<div class="tta-empty">No positive asset categories are present in the latest snapshot.</div>';}
   function csvCell(v){const s=(typeof v==='string'&&/^\s*[=+@-]/.test(v)?"'":'')+String(v??'');return /[",]/.test(s)||s.includes(String.fromCharCode(10))||s.includes(String.fromCharCode(13))?`"${s.replace(/"/g,'""')}"`:s;}
   function downloadTextFile(name,text,type='text/plain;charset=utf-8'){const blob=new Blob([text],{type}),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1500);}
   function backupPayload(){return {schema:1,app:'Torn Cash Flow Analyzer',version:VERSION,exportedAt:nowSec(),data:{transactions:state.transactions,cashFlows:state.cashFlows,playerTransfers:state.playerTransfers,playerTrades:state.playerTrades,itemConsumptions:state.itemConsumptions,unrecognizedFinancial:state.unrecognizedFinancial,financialSnapshots:state.financialSnapshots,goals:state.goals,tracked:state.tracked,pinnedIds:state.pinnedIds,hiddenIds:state.hiddenIds,financialExclusionRules:state.financialExclusionRules,financialOverrides:state.financialOverrides,excludedViewFilter:state.excludedViewFilter,sync:state.sync,dateMode:state.dateMode,customFrom:state.customFrom,customTo:state.customTo,granularity:state.granularity,netWorthDate:state.netWorthDate,netWorthTrackingStartedAt:state.netWorthTrackingStartedAt}};}
   function exportBackup(){downloadTextFile(`torn-cash-flow-backup-${new Date().toISOString().slice(0,10)}.json`,JSON.stringify(backupPayload(),null,2),'application/json;charset=utf-8');}
   function exportCashCsv(){const rows=allCashFlows(),head=['Timestamp TCT','Direction','Category','Title','Details','Source','Amount','Included in calculations','Exclusion reason','Item ID','Quantity','Counterparty ID','Counterparty'];const body=rows.map(x=>[tctDateTimeStr(x.timestamp),x.direction,x.category,x.title,flowDetailText(x),x.source,x.amount,x._financialExcluded?'No':'Yes',x._financialExcluded?x._financialReason:'',x.itemId||'',x.qty||'',x.counterpartyId||'',x.counterpartyName||'']);downloadTextFile(`torn-cash-flow-${new Date().toISOString().slice(0,10)}.csv`,[head,...body].map(r=>r.map(csvCell).join(',')).join(String.fromCharCode(10)),'text/csv;charset=utf-8');}
-  function exportNetWorthCsv(){const head=['Timestamp TCT','Total','Money','Items','Points','Other assets'];const body=(state.financialSnapshots||[]).filter(x=>x?.networth).map(x=>{const n=x.networth;return [tctDateTimeStr(n.timestamp||x.timestamp),n.total,sumMoneyTree(n.money),sumMoneyTree(n.items),Number(n.points)||0,sumMoneyTree(n.assets)];});downloadTextFile(`torn-net-worth-${new Date().toISOString().slice(0,10)}.csv`,[head,...body].map(r=>r.map(csvCell).join(',')).join(String.fromCharCode(10)),'text/csv;charset=utf-8');}
+  function exportNetWorthCsv(){const head=['Timestamp TCT','Total','Money','Items','Points','Other assets','Personal faction money','Adjusted net worth (estimate)'];const body=(state.financialSnapshots||[]).filter(x=>x?.networth).map(x=>{const n=x.networth;return [tctDateTimeStr(n.timestamp||x.timestamp),n.total,sumMoneyTree(n.money),sumMoneyTree(n.items),Number(n.points)||0,sumMoneyTree(n.assets),factionBalance(x)??'',adjustedFactionNetWorth(x)??''];});downloadTextFile(`torn-net-worth-${new Date().toISOString().slice(0,10)}.csv`,[head,...body].map(r=>r.map(csvCell).join(',')).join(String.fromCharCode(10)),'text/csv;charset=utf-8');}
   function importBackup() {
     if(state.syncing||state.backgroundSyncing)throw new AnalyzerError('IMPORT_SYNC_ACTIVE','Stop the active sync before importing history.');
     const input=document.createElement('input');input.type='file';input.accept='.json,application/json';input.style.display='none';document.body.appendChild(input);
@@ -2248,24 +2255,25 @@
       if(cashIn>0)metaParts.push(`Cash received +${money(cashIn)}`);if(cashOut>0)metaParts.push(`Cash given -${money(cashOut)}`);if(itemInValue>0)metaParts.push(`Items received +${money(itemInValue)}`);if(itemOutValue>0)metaParts.push(`Items given -${money(itemOutValue)}`);if(detail)metaParts.push(detail);if(assetDetail)metaParts.push(assetDetail);metaParts.push(impactKnown?`Est. net-worth impact ${impact>=0?'+':''}${money(impact)}`:assetUnvalued?'Net-worth impact unavailable: traded assets have no verified executed price':'Net-worth impact unavailable because at least one traded item has no market value');
       rows.push({timestamp:ts,kind:'player-trade',icon:'\u21C4',title:`Player Trade with ${who}`,meta:metaParts.join(' \u00B7 '),value:impactKnown?Math.abs(impact):0,valueClass:impactKnown?(impact>=0?'pos':'neg'):'',prefix:impactKnown?(impact>=0?'+':'-'):'',impact:impactKnown?impact:null,impactKnown});
     }
-    for(const t of state.playerTransfers||[]){const ts=Number(t?.timestamp)||0;if(ts<from||ts>to||t?.type!=='item')continue;const item=catalogItem(t.itemId),q=Math.max(0,Number(t.qty)||0),market=q*Math.max(0,Number(item.marketPrice)||0),incoming=t.direction==='in',who=t.counterpartyName||((Number(t.counterpartyId)||0)>0?`#${t.counterpartyId}`:'another player'),impactKnown=market>0,impact=impactKnown?(incoming?market:-market):0;rows.push({timestamp:ts,kind:incoming?'player-item-in':'player-item-out',icon:incoming?'\u21E3':'\u21E1',title:`${incoming?'Received':'Sent'} ${qty(q)} \u00D7 ${item.name}`,meta:`Player transfer ${incoming?'from':'to'} ${who}${t.message?` \u00B7 ${t.message}`:''}${market?` \u00B7 Est. value ${money(market)}`:' \u00B7 Net-worth impact unavailable (no item market value)'}`,value:impactKnown?market:0,valueClass:impactKnown?(incoming?'pos':'neg'):'',prefix:impactKnown?(incoming?'+':'-'):'',impact:impactKnown?impact:null,impactKnown});}
+    for(const t of state.playerTransfers||[]){const ts=Number(t?.timestamp)||0;if(ts<from||ts>to||t?.type!=='item')continue;const item=catalogItem(t.itemId),q=Math.max(0,Number(t.qty)||0),market=q*Math.max(0,Number(item.marketPrice)||0),incoming=t.direction==='in',who=t.counterpartyName||((Number(t.counterpartyId)||0)>0?`#${t.counterpartyId}`:'another player'),impactKnown=market>0,impact=impactKnown?(incoming?market:-market):0;rows.push({timestamp:ts,kind:incoming?'player-item-in':'player-item-out',icon:incoming?'\u21E3':'\u21E1',title:`${incoming?'Received':'Sent'} ${qty(q)} \u00D7 ${item.name}`,meta:`Player transfer ${incoming?'from':'to'} ${who}${t.message?` \u00B7 ${t.message}`:''}${market?` \u00B7 Est. value at current catalog price ${money(market)}`:' \u00B7 Net-worth impact unavailable (no item market value)'}`,value:impactKnown?market:0,valueClass:impactKnown?(incoming?'pos':'neg'):'',prefix:impactKnown?(incoming?'+':'-'):'',impact:impactKnown?impact:null,impactKnown});}
     const consumptionGroups=new Map();
     for(const t of state.itemConsumptions||[]){const ts=Number(t?.timestamp)||0;if(ts<from||ts>to)continue;const itemId=Number(t?.itemId)||0,q=Math.max(0,Number(t?.qty)||0);if(!(itemId>0&&q>0))continue;const item=catalogItem(itemId),market=q*Math.max(0,Number(item.marketPrice)||0),evt=(rawFifoAnalytics(itemId).events||[]).find(e=>String(e.id)===`consume:${t.id}`),basis=Math.max(0,Number(evt?.costBasis)||0),minute=Math.floor(ts/60),useTitle=String(t?.title||'Item use'),key=`${itemId}|${useTitle}|${minute}`;let g=consumptionGroups.get(key);if(!g){g={timestamp:ts,itemId,itemName:item.name,title:useTitle,qty:0,market:0,basis:0,count:0};consumptionGroups.set(key,g);}g.timestamp=Math.min(g.timestamp,ts);g.qty+=q;g.market+=market;g.basis+=basis;g.count++;}
     for(const g of consumptionGroups.values()){const impactValue=g.market||g.basis,impact=impactValue>0?-impactValue:0,impactKnown=impactValue>0;rows.push({timestamp:g.timestamp,kind:'item-consumed',icon:'\u2212',title:`Used ${qty(g.qty)} \u00D7 ${g.itemName}`,meta:`${g.title}${g.count>1?` \u00B7 ${qty(g.count)} use logs combined`:''}${g.market?` \u00B7 Est. value removed ${money(g.market)}`:''}${g.basis?` \u00B7 FIFO cost basis removed ${money(g.basis)}`:''}${!g.market&&g.basis?' \u00B7 Using FIFO cost basis as value fallback':''}`,value:impactKnown?impactValue:0,valueClass:impactKnown?'neg':'',prefix:impactKnown?'-':'',impact:impactKnown?impact:null,impactKnown});}
-    for(const x of state.cashFlows||[]){const ts=Number(x?.timestamp)||0;if(ts<from||ts>to||x?.transfer||String(x?.direction||'').startsWith('transfer')||isNonCashCompanyAdminLog(x?.title)||isMissionCreditPurchase(x?.title))continue;const amount=Math.max(0,Number(x?.amount)||0);if(!(amount>0))continue;const incoming=x.direction==='in',impact=incoming?amount:-amount,isCompany=x.category==='Company Profit / Loss'||x.source==='Company Daily Adjustment',impactKnown=isCompany||cashFlowNetWorthImpactKnown(x);if(isCompany){companySeen=true;companyNet+=impact;}const companyMeta=isCompany?`Company daily adjustment \u00B7 Gross ${money(x.grossIncome)} \u00B7 Wages ${money(x.wages)} \u00B7 Advertising ${money(x.advertisementBudget)}`:`${x.category||'Cash'} \u00B7 ${x.source||'Torn Log'}${impactKnown?'':' \u00B7 Cash side shown; counterpart asset value is not safely known'}`;rows.push({timestamp:ts,kind:isCompany?'company-pl':(incoming?'money-in':'money-out'),icon:isCompany?'\u25A3':(incoming?'\u2191':'\u2193'),title:x.title||x.category||(incoming?'Money received':'Money spent'),meta:companyMeta,value:impactKnown?amount:0,valueClass:impactKnown?(incoming?'pos':'neg'):'',prefix:impactKnown?(incoming?'+':'-'):'',impact:impactKnown?impact:null,impactKnown});}
+    for(const x of state.cashFlows||[]){const ts=Number(x?.timestamp)||0;if(ts<from||ts>to||x?.nonPersonal===true||x?.transfer||String(x?.direction||'').startsWith('transfer')||isNonCashCompanyAdminLog(x?.title)||isMissionCreditPurchase(x?.title))continue;const amount=Math.max(0,Number(x?.amount)||0);if(!(amount>0))continue;const incoming=x.direction==='in',impact=incoming?amount:-amount,isCompany=x.category==='Company Profit / Loss'||x.source==='Company Daily Adjustment',impactKnown=isCompany||cashFlowNetWorthImpactKnown(x);if(isCompany){companySeen=true;companyNet+=impact;}const companyMeta=isCompany?`Company daily adjustment \u00B7 Gross ${money(x.grossIncome)} \u00B7 Wages ${money(x.wages)} \u00B7 Advertising ${money(x.advertisementBudget)}`:`${x.category||'Cash'} \u00B7 ${x.source||'Torn Log'}${impactKnown?'':' \u00B7 Cash side shown; counterpart asset value is not safely known'}`;rows.push({timestamp:ts,kind:isCompany?'company-pl':(incoming?'money-in':'money-out'),icon:isCompany?'\u25A3':(incoming?'\u2191':'\u2193'),title:x.title||x.category||(incoming?'Money received':'Money spent'),meta:companyMeta,value:impactKnown?amount:0,valueClass:impactKnown?(incoming?'pos':'neg'):'',prefix:impactKnown?(incoming?'+':'-'):'',impact:impactKnown?impact:null,impactKnown});}
     const valuedRows=rows.filter(x=>x.impactKnown!==false&&Number.isFinite(Number(x.impact))),detectedNet=valuedRows.reduce((n,x)=>n+Number(x.impact),0),unvaluedEvents=rows.length-valuedRows.length;const componentChanges=baseline&&latest?netWorthComponentChanges(baseline.networth,latest.networth):[];rows.sort((a,b)=>b.timestamp-a.timestamp||String(a.title).localeCompare(String(b.title)));return {from,to,snapshots,before,latest,baseline,delta,rows,companyNet:companySeen?companyNet:null,detectedNet,valuedEvents:valuedRows.length,unvaluedEvents,componentChanges};
   }
   function dailyNetWorthChangesHtml() {
     const selection=selectedNetWorthDay(),d=dailyNetWorthActivity(selection.dayStart),baselineTs=Number(d.baseline?.networth?.timestamp||d.baseline?.timestamp)||0,latestTs=Number(d.latest?.networth?.timestamp||d.latest?.timestamp)||0,isToday=d.from===selection.today;
+    const adjBefore=adjustedFactionNetWorth(d.baseline),adjAfter=adjustedFactionNetWorth(d.latest),adjDelta=adjBefore===null||adjAfter===null||d.baseline===d.latest?null:adjAfter-adjBefore;
     const deltaText=d.delta==null?'Waiting for comparable snapshots':`${d.delta>=0?'+':''}${money(d.delta)}`;
     const deltaClass=d.delta==null?'':d.delta>=0?'pos':'neg';
     const baselineText=!d.latest?`No stored net-worth snapshot for ${tctDateStr(d.from)}`:d.delta==null?`Only one Torn snapshot this day \u00B7 ${tctDateTimeStr(latestTs)} TCT \u00B7 sync again later for a within-day snapshot movement`:`From first snapshot ${tctDateTimeStr(baselineTs)} to latest ${tctDateTimeStr(latestTs)} TCT`;
     const companyText=d.companyNet==null?'No recorded company P/L':`${d.companyNet>=0?'+':''}${money(d.companyNet)}`;
     const companyClass=d.companyNet==null?'':d.companyNet>=0?'pos':'neg';
-    const detectedText=`${d.detectedNet>=0?'+':''}${money(d.detectedNet)}`,detectedClass=d.detectedNet>=0?'pos':'neg',gap=d.delta==null?null:d.delta-d.detectedNet,gapText=gap==null?'Waiting for comparable Torn snapshots':`${gap>=0?'+':''}${money(gap)} difference vs Torn snapshot`;
+    const detectedText=`${d.detectedNet>=0?'+':''}${money(d.detectedNet)}`,detectedClass=d.detectedNet>=0?'pos':'neg',windowMove=snapshotWindowMovement(d.rows,baselineTs,latestTs),gap=adjDelta==null||!windowMove?null:adjDelta-windowMove.net,gapText=gap==null?'Waiting for comparable adjusted snapshots':`${gap>=0?'+':''}${money(gap)} estimated difference vs adjusted snapshot window`;
     const componentHtml=(d.componentChanges||[]).length?`<div class="tta-fin-section"><div class="tta-sectionhead"><div><small>Torn snapshot components</small><h3>What changed between stored snapshots</h3></div><span class="tta-sectionhint">${qty(d.componentChanges.length)} changed</span></div><div class="tta-breakdown">${d.componentChanges.slice(0,12).map(c=>`<div class="tta-fin-row"><span>${esc(netWorthComponentLabel(c.key))}</span><b class="${c.delta>=0?'pos':'neg'}">${c.delta>=0?'+':''}${money(c.delta)}</b></div>`).join('')}</div>${d.componentChanges.length>12?`<div class="tta-morehint">Showing the 12 largest component movements.</div>`:''}</div>`:'';
     const rows=d.rows.slice(0,20).map(x=>`<div class="tta-nw-change"><div class="tta-nw-change-icon">${esc(x.icon)}</div><div class="tta-nw-change-copy"><strong>${esc(x.title)}</strong><small>${esc(tctDateTimeStr(x.timestamp))} TCT \u00B7 ${esc(x.meta)}</small></div><div class="tta-nw-change-value ${x.valueClass||''}">${x.impactKnown===false?'\u2014':`${x.prefix||''}${money(x.value||0)}`}</div></div>`).join('');
-    return `<section class="tta-fin-section tta-nw-daily"><div class="tta-sectionhead"><div><small>${isToday?'Current':'Selected'} TCT day</small><h3>${esc(tctDateStr(d.from))} net-worth changes</h3></div><span class="tta-sectionhint">${qty(d.rows.length)} detected event${d.rows.length===1?'':'s'}</span></div><div class="tta-nw-daypicker"><label><span>View TCT date</span><input id="tta-networth-date" type="date" min="${tctInputDate(selection.first)}" max="${tctInputDate(selection.today)}" value="${esc(selection.date)}"></label><button class="tta-btn secondary" data-act="netWorthToday" ${isToday?'disabled':''}>Today</button><div class="tta-nw-dayrange">Tracking since <b>${esc(tctDateStr(selection.first))}</b>.</div></div><div class="tta-nw-daily-metrics"><div class="tta-nw-metric-card tta-nw-delta"><div><small>Analyzer-detected movement</small><b class="${detectedClass}">${esc(detectedText)}</b></div><span>${qty(d.valuedEvents)} valued event${d.valuedEvents===1?'':'s'}${d.unvaluedEvents?` \u00B7 ${qty(d.unvaluedEvents)} unvalued`:''}<br>${esc(gapText)}</span></div><div class="tta-nw-metric-card tta-nw-company-delta"><small>Torn snapshot movement</small><b class="${deltaClass}">${esc(deltaText)}</b><span>${esc(baselineText)}</span></div><div class="tta-nw-metric-card tta-nw-company-delta tta-nw-company-card"><small>Recorded company P/L</small><b class="${companyClass}">${esc(companyText)}</b><span>${d.companyNet==null?'No company adjustment for this TCT day.':'Included at the recorded 18:00 TCT company cycle.'}</span></div></div>${componentHtml}<div class="tta-nw-change-list">${rows||`<div class="tta-empty tta-nw-empty">No item, cash, transfer, sale or company P/L events were detected for ${esc(tctDateStr(d.from))}.</div>`}</div>${d.rows.length>20?`<div class="tta-morehint">Showing the latest 20 of ${qty(d.rows.length)} detected events for this TCT day.</div>`:''}<details class="tta-nw-method"><summary>How these movements are calculated</summary><p>Analyzer-detected movement is the signed sum of valued events shown for this TCT day. Paid item buys use cash paid versus estimated item value gained; sales use cash received versus estimated item value removed. Torn snapshot movement needs at least two stored snapshots inside the selected TCT day. Catalog repricing, unrecognized assets, snapshot timing and Torn's own valuation rules can create a difference. Company P/L is included when recorded, and Player Trades use actual trade cash plus current catalog values of items received or given.</p></details></section>`;
+    return `<section class="tta-fin-section tta-nw-daily"><div class="tta-sectionhead"><div><small>${isToday?'Current':'Selected'} TCT day</small><h3>${esc(tctDateStr(d.from))} net-worth changes</h3></div><span class="tta-sectionhint">${qty(d.rows.length)} detected event${d.rows.length===1?'':'s'}</span></div><div class="tta-nw-daypicker"><label><span>View TCT date</span><input id="tta-networth-date" type="date" min="${tctInputDate(selection.first)}" max="${tctInputDate(selection.today)}" value="${esc(selection.date)}"></label><button class="tta-btn secondary" data-act="netWorthToday" ${isToday?'disabled':''}>Today</button><div class="tta-nw-dayrange">Tracking since <b>${esc(tctDateStr(selection.first))}</b>.</div></div><div class="tta-nw-daily-metrics"><div class="tta-nw-metric-card tta-nw-delta"><div><small>Analyzer-detected movement</small><b class="${detectedClass}">${esc(detectedText)}</b></div><span>${qty(d.valuedEvents)} valued event${d.valuedEvents===1?'':'s'}${d.unvaluedEvents?` \u00B7 ${qty(d.unvaluedEvents)} unvalued`:''}<br>${esc(windowMove?`Snapshot-window activity: ${money(windowMove.net)}; ${windowMove.outside} outside interval; ${windowMove.unvalued} unvalued.`:'Snapshot-window activity unavailable.')}<br>${esc(gapText)}</span></div><div class="tta-nw-metric-card tta-nw-company-delta"><small>Torn snapshot movement</small><b class="${deltaClass}">${esc(deltaText)}</b><span>${esc(baselineText)}</span></div><div class="tta-nw-metric-card tta-nw-company-delta tta-nw-company-card"><small>Recorded company P/L</small><b class="${companyClass}">${esc(companyText)}</b><span>${d.companyNet==null?'No company adjustment for this TCT day.':'Included at the recorded 18:00 TCT company cycle.'}</span></div></div><div class="tta-fin-row"><span>Adjusted snapshot movement (estimate)</span><b>${adjDelta===null?'Waiting for comparable snapshots':money(adjDelta)}</b></div>${componentHtml}<div class="tta-nw-change-list">${rows||`<div class="tta-empty tta-nw-empty">No item, cash, transfer, sale or company P/L events were detected for ${esc(tctDateStr(d.from))}.</div>`}</div>${d.rows.length>20?`<div class="tta-morehint">Showing the latest 20 of ${qty(d.rows.length)} detected events for this TCT day.</div>`:''}<details class="tta-nw-method"><summary>How these movements are calculated</summary><p>Analyzer-detected movement is the signed sum of valued events for the entire TCT day. The estimated reconciliation compares only events after the first snapshot and through the last snapshot with the adjusted wealth movement; same-second ordering, asynchronous money snapshots and historical prices remain uncertain. Paid item buys use cash paid versus estimated item value gained; sales use cash received versus estimated item value removed. Torn snapshot movement needs at least two stored snapshots inside the selected TCT day. Catalog repricing, unrecognized assets, snapshot timing and Torn's own valuation rules can create a difference. Company P/L is included when recorded, and Player Trades use actual trade cash plus current catalog values of items received or given.</p></details></section>`;
   }
   function excludedFinancialRecords() {
     const map=new Map();
@@ -2301,7 +2309,7 @@
   function netWorthHtml() {
     const snap=latestFinancialSnapshot(),nw=snap?.networth,portfolio=analyzerPortfolio(true),all=cashFlowSummary(0,Number.MAX_SAFE_INTEGER,{includeExcluded:true});const itemTotal=nw?sumNumeric(nw.items):0,assetTotal=nw?sumNumeric(nw.assets):0;
     const snapshotDetails=`<details class="tta-nw-breakdowns"><summary>Detailed Torn wealth locations</summary><div class="tta-fin-section"><h3>Current wealth locations \u00B7 /user/money</h3>${snap?.money?moneyBreakdownHtml(snap.money):'<div class="tta-empty tta-nw-empty">No current wealth snapshot loaded.</div>'}</div><div class="tta-fin-section"><h3>Net-worth money / liabilities</h3>${nw?moneyBreakdownHtml(nw.money):'<div class="tta-empty tta-nw-empty">No Torn net-worth snapshot loaded.</div>'}</div><div class="tta-fin-section"><h3>Items by Torn location</h3>${nw?moneyBreakdownHtml(nw.items):''}</div><div class="tta-fin-section"><h3>Other assets</h3>${nw?moneyBreakdownHtml(nw.assets):''}</div></details>`;
-    return `${header('Net Worth','Torn snapshot + analyzer acquisition portfolio',true)}<div class="tta-content tta-networth-page">${periodChipsHtml()}<div class="tta-fin-section tta-nw-snapshot-hero"><div class="tta-stat main"><label>Torn-reported total net worth</label><b class="tta-networth-total">${nw?money(nw.total):'No snapshot yet'}</b></div><div class="tta-snapshot-note">${nw?`Snapshot ${esc(tctDateTimeStr(nw.timestamp||snap.timestamp))} TCT \u00B7 Torn currently marks API v2 networth as unstable.`:'Run Sync to request /user/networth and /user/money.'}</div></div>${dailyNetWorthChangesHtml()}<div class="tta-fin-section"><div class="tta-sectionhead"><div><small>History</small><h3>Net-worth timeline</h3></div><span class="tta-sectionhint">Daily latest snapshots</span></div>${netWorthTimelineHtml()}</div><div class="tta-fin-section"><div class="tta-sectionhead"><div><small>Latest snapshot</small><h3>Asset allocation</h3></div></div>${assetAllocationHtml(nw)}</div><div class="tta-cashhero tta-nw-quickstats"><div class="tta-cashcard"><small>Torn item holdings</small><b>${nw?money(itemTotal):'\u2014'}</b></div><div class="tta-cashcard"><small>Torn assets</small><b>${nw?money(assetTotal):'\u2014'}</b></div><div class="tta-cashcard main"><small>Points value</small><b>${nw?money(nw.points):'\u2014'}</b></div></div>${snapshotDetails}<div class="tta-fin-section"><h3>Analyzer item portfolio</h3><div class="tta-fin-grid tta-nw-portfolio-grid"><div class="tta-stat"><label>Historical acquisition cost</label><b>${money(portfolio.acquiredCost)}</b></div><div class="tta-stat"><label>Recorded remaining cost basis</label><b>${money(portfolio.remainingCost)}</b></div><div class="tta-stat"><label>Recorded remaining market value</label><b>${money(portfolio.marketValue)}</b></div><div class="tta-stat"><label>Unrealized gain / loss</label><b class="${portfolio.unrealized>=0?'pos':'neg'}">${money(portfolio.unrealized)}</b></div><div class="tta-stat"><label>Realized FIFO profit</label><b class="${portfolio.realizedProfit>=0?'pos':'neg'}">${money(portfolio.realizedProfit)}</b></div><div class="tta-stat"><label>All recognized cash-flow net</label><b class="${all.net>=0?'pos':'neg'}">${money(all.net)}</b></div></div></div><div class="tta-fin-section"><h3>Items acquired by method</h3><div class="tta-breakdown">${portfolio.byMethod.map(r=>`<div class="tta-breakrow"><span>${esc(r.method)} \u00B7 ${qty(r.qty)} acquired \u00B7 ${qty(r.remaining)} remaining</span><b>${money(r.market,true)}</b><b class="${r.profit>=0?'pos':'neg'} secondary-value">${money(r.profit,true)}</b></div>`).join('')||'<div class="tta-empty tta-nw-empty">No acquisition history yet.</div>'}</div><details class="tta-nw-method"><summary>About analyzer portfolio values</summary><p>Market value uses current Torn catalog price \u00D7 analyzer-recorded remaining quantity. Sent or consumed items reduce the oldest FIFO lots without creating sale profit. This accounting view does not replace Torn's official net-worth total.</p></details></div><div class="tta-settings-actions tta-nw-actions"><button class="tta-btn secondary" data-act="refreshFinancial">Refresh financial snapshot</button><button class="tta-btn secondary" data-act="trade">Open Trade Analysis</button></div></div>`;
+    return `${header('Net Worth','Torn snapshot + analyzer acquisition portfolio',true)}<div class="tta-content tta-networth-page">${periodChipsHtml()}<div class="tta-fin-section tta-nw-snapshot-hero"><div class="tta-stat main"><label>Torn-reported total net worth</label><b class="tta-networth-total">${nw?money(nw.total):'No snapshot yet'}</b></div><div class="tta-snapshot-note">${nw?`Snapshot ${esc(tctDateTimeStr(nw.timestamp||snap.timestamp))} TCT \u00B7 Torn currently marks API v2 networth as unstable.`:'Run Sync to request /user/networth and /user/money.'}</div></div>${dailyNetWorthChangesHtml()}<div class="tta-fin-section"><div class="tta-sectionhead"><div><small>History</small><h3>Net-worth timeline</h3></div><span class="tta-sectionhint">Daily latest snapshots</span></div>${netWorthTimelineHtml()}</div><div class="tta-fin-section"><h3>Adjusted net worth history (estimate)</h3>${netWorthTimelineHtml(true)}</div><div class="tta-fin-section"><div class="tta-sectionhead"><div><small>Latest snapshot</small><h3>Official Torn asset allocation</h3></div></div>${assetAllocationHtml(nw)}</div><div class="tta-cashhero tta-nw-quickstats"><div class="tta-cashcard"><small>Torn item holdings</small><b>${nw?money(itemTotal):'\u2014'}</b></div><div class="tta-cashcard"><small>Torn assets</small><b>${nw?money(assetTotal):'\u2014'}</b></div><div class="tta-cashcard main"><small>Points value</small><b>${nw?money(nw.points):'\u2014'}</b></div></div>${factionAccountingHtml(snap)}${snapshotDetails}<div class="tta-fin-section"><h3>Analyzer item portfolio</h3><div class="tta-fin-grid tta-nw-portfolio-grid"><div class="tta-stat"><label>Historical acquisition cost</label><b>${money(portfolio.acquiredCost)}</b></div><div class="tta-stat"><label>Recorded remaining cost basis</label><b>${money(portfolio.remainingCost)}</b></div><div class="tta-stat"><label>Recorded remaining market value</label><b>${money(portfolio.marketValue)}</b></div><div class="tta-stat"><label>Unrealized gain / loss</label><b class="${portfolio.unrealized>=0?'pos':'neg'}">${money(portfolio.unrealized)}</b></div><div class="tta-stat"><label>Realized FIFO profit</label><b class="${portfolio.realizedProfit>=0?'pos':'neg'}">${money(portfolio.realizedProfit)}</b></div><div class="tta-stat"><label>All recognized cash-flow net</label><b class="${all.net>=0?'pos':'neg'}">${money(all.net)}</b></div></div></div><div class="tta-fin-section"><h3>Items acquired by method</h3><div class="tta-breakdown">${portfolio.byMethod.map(r=>`<div class="tta-breakrow"><span>${esc(r.method)} \u00B7 ${qty(r.qty)} acquired \u00B7 ${qty(r.remaining)} remaining</span><b>${money(r.market,true)}</b><b class="${r.profit>=0?'pos':'neg'} secondary-value">${money(r.profit,true)}</b></div>`).join('')||'<div class="tta-empty tta-nw-empty">No acquisition history yet.</div>'}</div><details class="tta-nw-method"><summary>About analyzer portfolio values</summary><p>Market value uses current Torn catalog price \u00D7 analyzer-recorded remaining quantity. Sent or consumed items reduce the oldest FIFO lots without creating sale profit. This accounting view does not replace Torn's official net-worth total.</p></details></div><div class="tta-settings-actions tta-nw-actions"><button class="tta-btn secondary" data-act="refreshFinancial">Refresh financial snapshot</button><button class="tta-btn secondary" data-act="trade">Open Trade Analysis</button></div></div>`;
   }
 
   function itemCard(item,precomputed=null) {
@@ -2331,6 +2339,15 @@
 
   function helpHtml() {
     return `${header('Help & Guide','How to use the Cash Flow Analyzer',true)}<div class="tta-content"><section class="tta-help-intro"><h2>Cash Flow Analyzer Guide</h2><p>Use this page as a quick reference for navigation, syncing and understanding each financial workspace. Your analyzed data stays in this device's local storage.</p></section><div class="tta-help-grid"><section class="tta-help-card wide"><div class="tta-help-card-head"><div class="icon">\uD83D\uDE80</div><h3>Getting started</h3></div><p>Open <b>Settings</b> and tap <b>Create key</b> to have Torn generate a custom API key with the analyzer's required selections. Copy the generated key back into Settings, tap <b>Save & test</b>, then run <b>Quick Sync</b>. Torn PDA's injected API key is also supported.</p></section><section class="tta-help-card"><div class="tta-help-card-head"><div class="icon">\u2301</div><h3>Background Quick Sync</h3></div><p>While the script is active, it checks for new data about every minute. It runs silently and does not interrupt scrolling, inputs or the page you are using.</p></section><section class="tta-help-card"><div class="tta-help-card-head"><div class="icon">\u26A1</div><h3>Quick Sync vs Full Resync</h3></div><p><b>Quick Sync</b> checks from the last successful sync forward. <b>Full Resync</b> rebuilds discovered local history from the beginning and should mainly be used for repairs or major backfills.</p></section><section class="tta-help-card"><div class="tta-help-card-head"><div class="icon">\u2195</div><h3>Cash Flow</h3></div><p>Shows recognized money coming in and going out, grouped into useful categories. Item-related rows also show the item name and quantity when available. Search and filter the ledger to inspect individual events. Internal transfers are excluded from earned/spent totals.</p></section><section class="tta-help-card"><div class="tta-help-card-head"><div class="icon">\u25A6</div><h3>Trade Analysis</h3></div><p>Uses FIFO accounting to match sales against your oldest recorded acquisitions. Tap an item for details, use the period selector for date ranges, and open Acquisition History for lot-level records.</p></section><section class="tta-help-card"><div class="tta-help-card-head"><div class="icon">\u25C7</div><h3>Net Worth</h3></div><p>Combines Torn's official net-worth/current-money snapshots with analyzer-recorded item activity. Player money/item transfers and completed Player Trades are shown as daily changes, used/consumed items reduce recorded inventory and appear as Net Worth changes, sold items include realized FIFO profit/loss, and the page includes a selectable daily-change view, recorded Company P/L activity, a timeline and asset allocation.</p></section><section class="tta-help-card"><div class="tta-help-card-head"><div class="icon">\u25EB</div><h3>Insights & Goals</h3></div><p>Breaks income and spending into categories, compares periods, surfaces unrecognized money-bearing logs, and tracks net-worth, cash or daily-income goals.</p></section><section class="tta-help-card"><div class="tta-help-card-head"><div class="icon">\u2637</div><h3>Acquisition History</h3></div><p>Shows individual acquisition lots, source/method, quantity, cost, sold status and realized FIFO results. Search, filter and sort to audit where your inventory came from.</p></section><section class="tta-help-card"><div class="tta-help-card-head"><div class="icon">\uD83D\uDCC5</div><h3>Periods, charts and filters</h3></div><p>Use 7, 14, 30 days, All or Custom periods. Day/week/month chart grouping changes visualization only; it does not alter the underlying cached history.</p></section><section class="tta-help-card wide"><div class="tta-help-card-head"><div class="icon">\uD83D\uDD12</div><h3>Data, backup & privacy</h3></div><p>Normalized analyzer data and financial snapshots are stored locally on your device. The analyzer does not sell or transmit your gameplay or financial history to the developer or third parties. API requests go only to Torn's official API. Raw Torn logs are not retained, and your API key is excluded from exported backups.</p></section><section class="tta-help-card wide"><div class="tta-help-card-head"><div class="icon">\uD83D\uDCA1</div><h3>Useful tip</h3></div><p>If a date range looks incomplete, run Quick Sync first. Use Full Resync only if historical data still appears missing. Net-worth daily change is snapshot-based, so more snapshots during the day give a clearer before-and-after comparison.</p></section><section class="tta-help-card wide"><div class="tta-help-card-head"><div class="icon">\u2728</div><h3>What's new?</h3></div><p>Review the user-facing improvements and fixes added since the v0.3.0 rebuild.</p><button class="tta-btn secondary" data-act="updates">View update history</button></section></div></div>`;
+  }
+
+  function factionAccountingHtml(snap){
+    const balance=factionBalance(snap),adjusted=adjustedFactionNetWorth(snap),rows=state.cashFlows||[],audit=state.unrecognizedFinancial||[];
+    const previous=(state.financialSnapshots||[]).filter(s=>s!==snap&&Number(s.moneyObservedAt)<Number(snap?.moneyObservedAt)&&factionBalance(s)!==null).sort((a,b)=>b.moneyObservedAt-a.moneyObservedAt)[0];
+    const r=factionReconciliation(previous,snap,rows,audit),dup=factionPotentialDuplicateCount(rows);
+    const review=audit.filter(x=>x.category==='Faction Accounting').length;
+    const fmt=v=>v===null?'Unavailable':money(v);
+    return `<div class="tta-fin-section"><h3>Faction accounting</h3><div class="tta-fin-grid"><div class="tta-stat"><label>Personal faction balance</label><b>${fmt(balance)}</b></div><div class="tta-stat"><label>Adjusted personal net worth (estimate)</label><b>${fmt(adjusted)}</b></div></div><p>Includes signed personal faction money only, not points or the faction treasury. The official Torn total is unchanged. Money and net-worth snapshots may have different cache times.</p><p>${r?'Recorded balance change: '+money(r.recorded)+'; observed: '+money(r.observed)+'; unexplained: '+money(r.difference)+'. Review snapshot timing, membership and missing events.':'Reconciliation requires two comparable new money observations.'}</p><p>${review} faction events pending classification; ${dup} same-second payout/payday pairs need review (not automatically merged).</p></div>`;
   }
 
 
@@ -2915,6 +2932,8 @@
 
   function parseLogEntry(entry) {
     const logTypeId=Number(entry.details?.id)||0;
+    if(logTypeId===4103)return directPlayerGiftAcquisitions(entry);
+    if([4102,4800,4810].includes(logTypeId))return [];
     const known=KNOWN_TRANSACTION_LOGS.get(logTypeId);
     const title=entry.details?.title||'';
     if(/\btrade\b/i.test(title))return[];
@@ -3113,6 +3132,9 @@
   }
   function parseCashFlowEntry(entry,parsedItemRows=[]) {
     const entryTitle=String(entry?.details?.title||'');
+    const direct=directPlayerMoneyEvent(entry);if(direct!==null)return direct.rows;
+    if(PLAYER_ITEM_LOGS.has(Number(entry?.details?.id)))return [];
+    const faction=factionEvent(entry);if(faction!==null)return faction.rows;
     if(isMissionCreditPurchase(entryTitle))return[]; // Credits do not debit the wallet.
     const crimeContext=/crime|burglary|shoplift|theft|robbery|pickpocket|fraud|hustl|bootleg|disposal|cybercrime/i.test(entryTitle);
     // A raw Torn event may legitimately project into several analyzer workspaces at once.
@@ -3150,15 +3172,12 @@
     const amount=Math.abs(Number(field.value)||0);if(!(amount>0))return[];
     return [{id:`cashlog:${entry.id}`,timestamp:Number(entry.timestamp)||0,direction,amount,category:cashFlowCategory(title,direction),source:'Torn Log',title,logId:logTypeId,field:field.path,transfer:direction.startsWith('transfer')}];
   }
-  function parsePlayerTransferEntry(entry) {
-    const logTypeId=Number(entry?.details?.id)||0,meta=PLAYER_ITEM_LOGS.get(logTypeId);if(!meta)return[];
-    const payload={...(entry?.params||{}),...(entry?.data||{})},cp=extractCounterparty(payload,meta.direction),items=normalizeItems(payload);
-    return items.filter(x=>Number(x.id)>0&&Number(x.qty)>0).map((x,i)=>({id:`playeritem:${entry.id}:${x.id}:${i}`,timestamp:Number(entry.timestamp)||0,type:'item',direction:meta.direction,itemId:Number(x.id),qty:Number(x.qty),logId:logTypeId,title:entry?.details?.title||meta.label,source:'Player Transfer',counterpartyId:cp.id||0,counterpartyName:cp.name||'',message:String(payload?.message||'')}));
-  }
-  function checkpointPlayerTransferRows(rows) {
-    if(!rows?.length)return 0;const map=new Map((state.playerTransfers||[]).map(x=>[String(x.id),x]));let added=0;
-    for(const row of rows){if(!row?.id||JSON.stringify(map.get(String(row.id)))===JSON.stringify(row))continue;map.set(String(row.id),row);added++;}
-    if(added){state.playerTransfers=[...map.values()].sort((a,b)=>(Number(a.timestamp)||0)-(Number(b.timestamp)||0));if(!save('playerTransfers',state.playerTransfers))throw new AnalyzerError('STORAGE_WRITE','Item transfers could not be saved.');resetAnalyticsCache();}return added;
+  function parsePlayerTransferEntry(entry) { return directPlayerItemRows(entry); }
+  function checkpointPlayerTransferRows(rows,logIds=[]) {
+    if(!rows?.length&&!logIds.length)return 0;
+    const previous=state.playerTransfers||[],next=replaceDirectPlayerItemRows(previous,rows,logIds);
+    if(JSON.stringify(previous)===JSON.stringify(next))return 0;
+    state.playerTransfers=next;if(!save('playerTransfers',next))throw new AnalyzerError('STORAGE_WRITE','Item transfers could not be saved.');resetAnalyticsCache();return rows.length||1;
   }
   function itemUseTitle(title) { return /^item use\b/i.test(String(title||'')); }
   function consumedItemsFromPayload(payload) {
@@ -3188,6 +3207,9 @@
     if(added){state.itemConsumptions=[...map.values()].sort((a,b)=>(Number(a.timestamp)||0)-(Number(b.timestamp)||0));if(!save('itemConsumptions',state.itemConsumptions))throw new AnalyzerError('STORAGE_WRITE','Item use history could not be saved.');resetAnalyticsCache();}return added;
   }
   function unrecognizedRowFor(entry) {
+    const directAudit=directPlayerAudit(entry);if(directAudit!==undefined)return directAudit;
+    const faction=factionEvent(entry);
+    if(faction!==null){const a=faction.audit;if(!a)return null;return {id:'unmapped:'+entry.id,timestamp:Number(entry.timestamp)||0,logId:Number(entry?.details?.id)||0,title:String(entry?.details?.title||''),category:'Faction Accounting',field:a.field,amount:a.amount,amountKnown:a.amountKnown,reason:a.reason};}
     const logTypeId=Number(entry?.details?.id)||0,title=String(entry?.details?.title||''),category=String(entry?.details?.category||entry?.category||'');
     if(isMissionCreditPurchase(title))return null;
     const huntingMissing=huntingMissingCashComponent(entry);
@@ -3609,6 +3631,169 @@
     return !!financialCashField(p,[...CASH_OUT_KEYS,...CASH_IN_KEYS,'rent','bet','stake','wager','amount','value','principal','winnings'])||
       /\b(?:purchase|paid|fee|sale|sold|rent|interest|winnings|deposit|withdraw|payment|income)\b/i.test(title);
   }
+
+  // Draft v0.5.14. Keep faction money separate from wallet earnings and treasury.
+  function factionInteger(v) {
+    if(typeof v==='string'&&!/^-?\d+$/.test(v))return null;
+    if(typeof v!=='number'&&typeof v!=='string')return null;
+    const n=Number(v);return Number.isSafeInteger(n)?n:null;
+  }
+  function factionField(payload,keys) {
+    const fields=keys.filter(k=>Object.prototype.hasOwnProperty.call(payload,k)).map(k=>({path:k,value:factionInteger(payload[k])}));
+    if(!fields.length||fields.some(f=>f.value===null)||fields.some(f=>f.value!==fields[0].value))return null;
+    return fields[0];
+  }
+  // Do not silently overwrite conflicting values across data and params.
+  function factionEntryField(entry,keys) {
+    const fields=[];
+    for(const payload of [entry?.params,entry?.data]){
+      if(!payload||typeof payload!=='object')continue;
+      for(const path of keys)if(Object.prototype.hasOwnProperty.call(payload,path))fields.push({path,value:factionInteger(payload[path])});
+    }
+    if(!fields.length||fields.some(f=>f.value===null||f.value!==fields[0].value))return null;
+    return fields[0];
+  }
+  function factionEvent(entry) {
+    const id=Number(entry?.details?.id)||0,title=String(entry?.details?.title||''),t=title.toLowerCase(),p={...(entry?.params||{}),...(entry?.data||{})};
+    const known=[6735,6736,6795,6810,6811].includes(id);
+    if(!known&&(!/\bfaction\b/.test(t)||/\b(?:points?|items?|loan|armory|armoury)\b/.test(t)))return null;
+    let kind='',keys=[],direction='',category='',delta=null,reason='';
+    if(id===6735||id===6810){kind='officer';keys=['money_given'];reason='Faction distribution: personal funding is not established';}
+    else if(id===6736){kind='withdrawal';keys=['money_given'];direction='transfer-in';category='Faction Transfer';}
+    else if(id===6811){kind='payday';keys=['money_given'];direction='in';category='Faction Income';delta=0;}
+    else if(id===6795){kind='payout';keys=['balance_change'];direction='in';category='Faction Income';}
+    else if(/\b(?:deposit|deposited|withdraw|withdrawal|withdrawn)\b/.test(t)&&/\b(?:money|cash|bank|vault)\b/.test(t)){
+      const withdrawal=/\b(?:withdraw|withdrawal|withdrawn)\b/.test(t);
+      kind=withdrawal?'withdrawal':'deposit';direction=withdrawal?'transfer-in':'transfer-out';category='Faction Transfer';
+      keys=withdrawal?['money','money_given','money_withdrawn','cash_withdrawn','money_received','cash_received','amount']:['money','money_deposited','cash_deposited','money_spent','money_sent','cash_spent','cash_sent','amount'];
+    }else if(/\b(?:donate|donated|donation)\b/.test(t)&&/\b(?:money|cash)\b/.test(t)){
+      kind='donation';keys=['money','money_donated','cash_donated','money_spent','amount'];direction='out';category='Faction Expense';delta=0;
+    }else if(/\b(?:balance|payout|payday|money|cash)\b/.test(t)){
+      kind='unknown';keys=['balance_change','money_given','money'];reason='Faction event has no verified personal accounting rule';
+    }else return null;
+    const field=factionEntryField(entry,keys);
+    if(!field)return {rows:[],audit:{kind,reason:reason||'Missing, conflicting or invalid faction money amount',field:keys.join(' / '),amountKnown:false,amount:0}};
+    const amount=field.value;
+    if(reason||amount<0)return {rows:[],audit:{kind,reason:reason||'Signed negative faction adjustment: reason not established',field:field.path,amountKnown:true,amount:Math.abs(amount),signedAmount:amount}};
+    if(amount===0)return {rows:[],audit:null};
+    if(kind==='deposit'||kind==='payout')delta=amount;
+    if(kind==='withdrawal')delta=-amount;
+    // Unique API log IDs are canonical; never deduplicate unrelated equal payments.
+    // A payout reference is only useful when a live schema establishes its semantics.
+    return {rows:[{id:'cashlog:'+String(entry.id),timestamp:Number(entry.timestamp)||0,direction,category,amount,source:'Torn Log',title,logId:id,field:field.path,transfer:direction.startsWith('transfer'),factionKind:kind,factionBalanceDelta:delta}],audit:null};
+  }
+  function factionBalance(snap) {
+    if(!snap?.money||!Object.prototype.hasOwnProperty.call(snap.money,'faction'))return null;
+    if(snap.money.faction===null)return 0;
+    return factionInteger(snap.money.faction?.money);
+  }
+  function adjustedFactionNetWorth(snap) {
+    const total=factionInteger(snap?.networth?.total),balance=factionBalance(snap);
+    if(total===null||balance===null)return null;
+    // Defensive against future API schema changes: do not add twice if included.
+    if(Object.prototype.hasOwnProperty.call(snap.networth.money||{},'faction'))return null;
+    const adjusted=total+balance;return Number.isSafeInteger(adjusted)?adjusted:null;
+  }
+  function factionReconciliation(first,last,rows,auditRows=[]) {
+    const a=factionBalance(first),b=factionBalance(last),from=factionInteger(first?.moneyObservedAt),to=factionInteger(last?.moneyObservedAt);
+    if(a===null||b===null||from===null||to===null||to<=from)return null;
+    if(first.money.faction===null||last.money.faction===null)return null;
+    const unique=new Map();for(const row of rows||[])if(row?.id&&row.timestamp>from&&row.timestamp<=to)unique.set(row.id,row);
+    const entries=[...unique.values()].filter(r=>r.factionKind&&Number.isSafeInteger(r.factionBalanceDelta));
+    const recorded=entries.reduce((n,r)=>n+r.factionBalanceDelta,0),observed=b-a;
+    const unresolved=(auditRows||[]).filter(r=>r.category==='Faction Accounting'&&r.timestamp>from&&r.timestamp<=to).length;
+    return {from,to,recorded,observed,difference:observed-recorded,unresolved,entries:entries.length};
+  }
+  function factionPotentialDuplicateCount(rows) {
+    // Review only: a time/amount match is not sufficient evidence to merge payments.
+    const groups=new Map();for(const r of rows||[]){if(!['payout','payday'].includes(r.factionKind))continue;const key=r.timestamp+':'+r.amount;const kinds=groups.get(key)||new Set();kinds.add(r.factionKind);groups.set(key,kinds);}
+    return [...groups.values()].filter(k=>k.size>1).length;
+  }
+
+
+  // Direct player transfers are gifts/payments, not internal account transfers.
+  function directPlayerMoneyEvent(entry) {
+    const logId=Number(entry?.details?.id),direction=logId===4800?'out':logId===4810?'in':null;
+    if(!direction)return null;
+    const p={...(entry?.params||{}),...(entry?.data||{})};
+    const keys=direction==='in'?['money','money_received','cash_received']:['money','money_sent','cash_sent'];
+    const f=factionEntryField(entry,keys);
+    if(!f||f.value<0)return {rows:[],audit:{field:keys.join(' / '),reason:'Missing, invalid, negative or conflicting direct player money amount',amountKnown:false,amount:0}};
+    if(!f.value)return {rows:[],audit:null};
+    const cp=extractCounterparty(p,direction),who=cp.name|| (cp.id?'#'+cp.id:'');
+    const title=(direction==='in'?'Money received':'Money sent')+(who?(direction==='in'?' from ':' to ')+who:'');
+    return {rows:[{id:'cashlog:'+entry.id,timestamp:Number(entry.timestamp)||0,direction,amount:f.value,category:'Player Transfers',source:'Player Transfer',title,logId,field:f.path,transfer:false,counterpartyId:cp.id||0,counterpartyName:cp.name||''}],audit:null};
+  }
+  // Validate every entry before projection. The generic normalizer may drop an
+  // invalid member of a multi-item payload, hiding a partial financial record.
+  function directPlayerQuantity(obj,keys,fallback) {
+    const values=keys.filter(k=>Object.prototype.hasOwnProperty.call(obj,k)).map(k=>factionInteger(obj[k]));
+    if(!values.length)return fallback;
+    return values.every(v=>v!==null&&v>0&&v===values[0])?values[0]:null;
+  }
+  function directPlayerItemVariant(value,defaultQty) {
+    const quantityKeys=['qty','quantity','amount','count'],idKeys=['id','item_id','itemId','itemID','itemid'];
+    const out=new Map();
+    function add(id,qty){
+      id=factionInteger(id);qty=factionInteger(qty);
+      if(id===null||id<=0||qty===null||qty<=0)return false;
+      const total=(out.get(id)||0)+qty;if(!Number.isSafeInteger(total))return false;
+      out.set(id,total);return true;
+    }
+    function visit(v){
+      if(typeof v==='string'||typeof v==='number')return add(v,defaultQty);
+      if(Array.isArray(v))return v.length>0&&v.every(visit);
+      if(!v||typeof v!=='object')return false;
+      if(idKeys.some(k=>Object.prototype.hasOwnProperty.call(v,k))){
+        return add(directPlayerQuantity(v,idKeys,null),directPlayerQuantity(v,quantityKeys,defaultQty));
+      }
+      // Explicit item-ID to quantity mappings. Reject ambiguous/unknown shapes.
+      const pairs=Object.entries(v);
+      return pairs.length>0&&pairs.every(([id,q])=>/^\d+$/.test(id)&&add(id,q&&typeof q==='object'&&!Array.isArray(q)?directPlayerQuantity(q,quantityKeys,null):q));
+    }
+    if(!visit(value))return [];
+    return [...out].sort((a,b)=>a[0]-b[0]).map(([id,qty])=>({id,qty}));
+  }
+  function directPlayerItems(entry) {
+    const sources=[entry?.params,entry?.data].filter(p=>p&&typeof p==='object');
+    const keys=['items','items_sent','items_received','item','item_sent','item_received','item_id','itemid'];
+    const quantityKeys=['quantity','qty','amount','count'];
+    const quantities=sources.flatMap(p=>quantityKeys.filter(k=>Object.prototype.hasOwnProperty.call(p,k)).map(k=>factionInteger(p[k])));
+    const q=quantities.length?quantities[0]:1;
+    if(q===null||q<=0||quantities.some(v=>v!==q))return [];
+    const variants=sources.flatMap(p=>keys.filter(k=>Object.prototype.hasOwnProperty.call(p,k)).map(k=>directPlayerItemVariant(p[k],q)));
+    if(!variants.length||!variants[0].length||variants.some(v=>JSON.stringify(v)!==JSON.stringify(variants[0])))return [];
+    return variants[0];
+  }
+  function directPlayerItemRows(entry) {
+    const logId=Number(entry?.details?.id),direction=logId===4102?'out':logId===4103?'in':null;
+    if(!direction)return [];
+    const p={...(entry?.params||{}),...(entry?.data||{})},cp=extractCounterparty(p,direction);
+    return directPlayerItems(entry).map(x=>({id:'playeritem:'+entry.id+':'+x.id,timestamp:Number(entry.timestamp)||0,nanostamp:entry.nanostamp?String(entry.nanostamp):undefined,type:'item',direction,itemId:x.id,qty:x.qty,logId,title:entry?.details?.title||(direction==='in'?'Item received':'Item sent'),source:'Player Transfer',counterpartyId:cp.id||0,counterpartyName:cp.name||'',message:String(p.message||'')}));
+  }
+  function directPlayerGiftAcquisitions(entry) {
+    return directPlayerItemRows(entry).filter(r=>r.direction==='in').map(r=>({id:String(entry.id)+':'+r.itemId,logId:r.logId,timestamp:r.timestamp,nanostamp:r.nanostamp,itemId:r.itemId,side:'buy',qty:r.qty,total:0,fee:0,netTotal:0,source:'Player Transfer',title:r.title,free:true,currency:'cash',costKnown:true,proceedsKnown:true,estimated:false}));
+  }
+  function directPlayerAudit(entry) {
+    const money=directPlayerMoneyEvent(entry);
+    const id=Number(entry?.details?.id);
+    if(money===null&&id!==4102&&id!==4103)return undefined;
+    const issue=money?money.audit:directPlayerItems(entry).length?null:{field:'items / item',reason:'Missing, conflicting or unsupported direct item transfer quantity',amountKnown:false,amount:0};
+    return issue?{id:'unmapped:'+entry.id,timestamp:Number(entry.timestamp)||0,logId:id,title:String(entry?.details?.title||''),category:'Player Transfers',...issue}:null;
+  }
+  function replaceDirectPlayerItemRows(previous,rows,logIds) {
+    const ids=new Set((logIds||[]).map(String)),map=new Map();
+    for(const row of previous||[]){const key=String(row.id),parts=key.split(':');if(parts[0]==='playeritem'&&ids.has(parts[1]))continue;map.set(key,row);}
+    for(const row of rows||[])if(row?.id)map.set(String(row.id),row);
+    return [...map.values()].sort((a,b)=>Number(a.timestamp)-Number(b.timestamp)||String(a.id).localeCompare(String(b.id)));
+  }
+  function snapshotWindowMovement(rows,from,to) {
+    if(!Number.isFinite(from)||!Number.isFinite(to)||from<=0||to<=from)return null;
+    const window=(rows||[]).filter(r=>Number(r.timestamp)>from&&Number(r.timestamp)<=to);
+    const valued=window.filter(r=>r.impactKnown!==false&&typeof r.impact==='number'&&Number.isFinite(r.impact));
+    return {net:valued.reduce((n,r)=>n+r.impact,0),valued:valued.length,unvalued:window.length-valued.length,outside:(rows||[]).length-window.length};
+  }
+
 
 
   // Source: fixtures.js
@@ -4142,7 +4327,7 @@
       if(boundaryRecovered)job.diagnostics.boundaryRecoveries=(Number(job.diagnostics.boundaryRecoveries)||0)+1;
       if(denseBoundaryRecovered)job.diagnostics.denseBoundaryRecoveries=(Number(job.diagnostics.denseBoundaryRecoveries)||0)+1;
       if(!rows.length){advanceResumableLogBatch(job);await checkpointSyncJob(job,`${label} \u00B7 page ${page} complete`);continue;}
-      const parsedRows=[],transferPage=[],consumptionPage=[],cashPage=[],cashLogIds=[],financialAuditPage=[];
+      const parsedRows=[],transferPage=[],transferLogIds=[],consumptionPage=[],cashPage=[],cashLogIds=[],financialAuditPage=[];
       job.diagnostics.rawRows=(Number(job.diagnostics.rawRows)||0)+rows.length;
       for(const r of rows){
         const ts=Number(r?.timestamp)||0;if(ts<scanPeriod.from||ts>scanPeriod.to)continue;
@@ -4152,6 +4337,7 @@
         // Multi-workspace projection: do not consume a raw event after the first match.
         // Item transactions, cash flow, transfers and consumption are independent views.
         const parsed=parseLogEntry(r);job.diagnostics.parsedRows+=parsed.length;job.diagnostics.matchedRows+=parsed.length;for(const t of parsed){if(t.side==='buy'){job.diagnostics.latestParsedAcquisitionTimestamp=Math.max(Number(job.diagnostics.latestParsedAcquisitionTimestamp)||0,Number(t.timestamp)||0);}if(t.side==='buy'&&t.source==='Foreign Market'){job.diagnostics.foreignBuyRows=(Number(job.diagnostics.foreignBuyRows)||0)+1;job.diagnostics.foreignBuyQty=(Number(job.diagnostics.foreignBuyQty)||0)+(Number(t.qty)||0);}}parsedRows.push(...parsed);
+        if(PLAYER_ITEM_LOGS.has(Number(r?.details?.id)))transferLogIds.push(String(r.id));
         const transferRows=parsePlayerTransferEntry(r);job.diagnostics.playerTransferRows=(Number(job.diagnostics.playerTransferRows)||0)+transferRows.length;transferPage.push(...transferRows);
         const consumptionRows=parseItemConsumptionEntry(r);job.diagnostics.itemConsumptionRows=(Number(job.diagnostics.itemConsumptionRows)||0)+consumptionRows.length;consumptionPage.push(...consumptionRows);
         const cashRows=parseCashFlowEntry(r,parsed);job.diagnostics.cashFlowRows=(Number(job.diagnostics.cashFlowRows)||0)+cashRows.length;cashPage.push(...cashRows);
@@ -4161,7 +4347,7 @@
       // Persist at most one financial-audit snapshot per completed log page.
       // This used to queue a full IndexedDB write for every raw log row.
       checkpointUnrecognizedFinancialBatch(financialAuditPage);
-      checkpointPlayerTransferRows(transferPage);checkpointItemConsumptionRows(consumptionPage);checkpointCashFlowRows(cashPage,cashLogIds);
+      checkpointPlayerTransferRows(transferPage,transferLogIds);checkpointItemConsumptionRows(consumptionPage);checkpointCashFlowRows(cashPage,cashLogIds);
       checkpointTransactionRows(job,parsedRows);
       const timestamps=rows.map(r=>Number(r?.timestamp)).filter(Number.isFinite);
       if(!timestamps.length||rows.some(r=>!(Number(r.timestamp)>0)||r.id==null))throw new AnalyzerError('LOG_SCHEMA','History contains invalid timestamps or event IDs.',{source:'User Logs'});
@@ -4514,7 +4700,7 @@
     if((state.transactions.length||state.cashFlows.length)&&state.sync.accountingVersion!==ACCOUNTING_VERSION){
       state.transactions=state.transactions.map(row=>row.side==='buy'&&!row.free&&!(Number(row.total)>0)?{...row,costKnown:false}:row);
       save('transactions',state.transactions);
-      reportDiagnostic('PARSER_UPDATED','warning','Trade accounting updated. Player Trades with property, company, faction or NAP legs now retain their asset types, and asset-exchange cash is classified as transfer rather than ordinary earnings or spending. Full Resync can reclassify older trades.',{source:'migration'});
+      reportDiagnostic('PARSER_UPDATED','warning','Accounting updated for faction deposits, withdrawals, payouts and officer distributions. Full Resync is required to reclassify older logs and player asset trades.',{source:'migration'});
     }
     await flushDurableStorage();
     for(const source of storageIssues)reportDiagnostic('STORAGE_READ','warning','A saved value could not be read; a default was used.',{source});

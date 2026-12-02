@@ -1,6 +1,6 @@
-  const VERSION = '0.5.13';
+  const VERSION = '0.5.14';
   // UI-only releases must not invalidate previously verified accounting history.
-  const ACCOUNTING_VERSION = '0.5.13';
+  const ACCOUNTING_VERSION = '0.5.14';
   const HISTORY_PAGINATION_VERSION = 3;
   const API_KEY = '_###PDA-APIKEY###_';
   const NS = 'tta:v1:';
@@ -37,6 +37,7 @@
     [6810,{direction:'out',field:'money_given',category:'Player Transfers',label:'Faction payday sent'}],
     [6811,{direction:'in',field:'money_given',category:'Faction Income',label:'Faction payday received'}],
     [6735,{direction:'out',field:'money_given',category:'Player Transfers',label:'Faction money given'}],
+    [6736,{direction:'transfer-in',field:'money_given',category:'Faction Transfer',label:'Faction money received'}],
     [5531,{direction:'in',field:'money',category:'Stocks / Investing',label:'Stock dividend'}],
   ]);
   const PLAYER_ITEM_LOGS = new Map([

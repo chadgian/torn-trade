@@ -340,12 +340,18 @@
   function dataQualityNotices() {
     const rows=[...(state.notices||[])],add=(code,message,context={})=>rows.push({code,severity:'warning',message,context});
     if(state.demo)return [...rows,{code:'DEMO_DATA',severity:'info',message:'Sample trade data. Connect a key in Settings for your history.',context:{}}];
+    const factionRows=state.cashFlows||[],factionAudit=state.unrecognizedFinancial||[],pairs=factionPotentialDuplicateCount(factionRows);
+    const playerReview=factionAudit.filter(r=>r.category==='Player Transfers').length;if(playerReview)add('PLAYER_TRANSFER_REVIEW',playerReview+' direct player transfer events need amount or quantity verification. They are excluded from new parsed totals. Full Resync repairs historical acquisition rows.',{count:playerReview});
+    if(pairs)add('FACTION_PAYOUT_REVIEW',pairs+' same-second payout/payday pairs require review; no amount-only deduplication was applied.',{count:pairs});
+    const fLatest=latestFinancialSnapshot(),fPrior=(state.financialSnapshots||[]).filter(s=>s!==fLatest&&Number(s.moneyObservedAt)<Number(fLatest?.moneyObservedAt)&&factionBalance(s)!==null).sort((a,b)=>b.moneyObservedAt-a.moneyObservedAt)[0];
+    const fRecon=factionReconciliation(fPrior,fLatest,factionRows,factionAudit);
+    if(fRecon&&fRecon.difference!==0)add('FACTION_BALANCE_GAP','Recorded faction balance movement differs from the observed movement. Check snapshot timing, faction membership and unclassified events; no income was inferred.',{source:'Faction Accounting'});
     const last=Number(state.sync?.lastSync)||0;
     if(!last)add('HISTORY_MISSING','History has not been checked yet. Quick Sync starts today; Full Resync loads older acquisitions.');
     else if(nowSec()-last>300)add('HISTORY_STALE',`History was last checked ${tctDateTimeStr(last)} TCT. Recent sales may be missing.`,{timestamp:last});
     if(!state.sync?.firstSyncComplete)add('HISTORY_PARTIAL','Older acquisitions may be missing. Use Full Resync for historical FIFO coverage.');
     else if(state.sync.historyPaginationVersion!==HISTORY_PAGINATION_VERSION)add('HISTORY_COVERAGE_RECHECK','Earlier history was checked with older cursor handling. Full Resync verifies that no older batches were excluded.');
-    if((state.transactions.length||state.cashFlows.length)&&state.sync?.accountingVersion!==ACCOUNTING_VERSION&&!rows.some(row=>row.code==='PARSER_UPDATED'))add('PARSER_UPDATED','Player Trade asset accounting changed. Full Resync is needed to reclassify older property, company, faction and NAP exchanges without guessing item profit.',{source:'migration'});
+    if((state.transactions.length||state.cashFlows.length)&&state.sync?.accountingVersion!==ACCOUNTING_VERSION&&!rows.some(row=>row.code==='PARSER_UPDATED'))add('PARSER_UPDATED','Faction and player trade accounting changed. Full Resync is needed to reclassify historical records.',{source:'migration'});
     const legacyBountyCosts=(state.cashFlows||[]).filter(row=>Number(row?.logId)===6700&&row?.bountyCostVerified!==true&&String(row?.field||'')!=='cost').length;
     if(legacyBountyCosts)add('BOUNTY_COST_RECHECK',`${qty(legacyBountyCosts)} bounty placement${legacyBountyCosts===1?'':'s'} may still show the listed reward instead of Torn's total placement cost.`,{count:legacyBountyCosts,source:'migration'});
     if(state.sync?.diagnostics?.customLogPermissions&&!rows.some(row=>row.code==='LOG_SCOPE'))add('LOG_SCOPE','This key restricts log access. Events outside its permissions may be missing.');
